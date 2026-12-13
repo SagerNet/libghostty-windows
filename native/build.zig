@@ -22,5 +22,4 @@ pub fn build(b: *std.Build) void {
         .linkage = .dynamic,
         .root_module = module,
     }));
-    b.getInstallStep().dependOn(&b.addInstallFile(ghostty.path("LICENSE"), "share/Ghostty-LICENSE.txt").step);
 }

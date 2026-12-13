@@ -23,6 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: recursive
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: 10.0.x
@@ -30,12 +32,15 @@ jobs:
         with:
           version: ${{ env.ZIG_VERSION }}
           use-cache: false
+      - name: Read Ghostty commit
+        id: ghostty
+        run: echo "commit=$(git rev-parse HEAD:ghostty)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v6
         with:
           path: |
             ~/.cache/zig
             native/.zig-cache
-          key: ghostty-vt-${{ env.ZIG_VERSION }}-${{ hashFiles('native/*') }}
+          key: ghostty-vt-${{ env.ZIG_VERSION }}-${{ steps.ghostty.outputs.commit }}-${{ hashFiles('native/*') }}
           restore-keys: ghostty-vt-${{ env.ZIG_VERSION }}-
       - name: Pack Windows x64 and ARM64
         run: |

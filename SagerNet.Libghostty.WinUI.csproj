@@ -17,7 +17,7 @@
     <RepositoryUrl>https://github.com/SagerNet/libghostty-windows</RepositoryUrl>
     <PackageProjectUrl>$(RepositoryUrl)</PackageProjectUrl>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <DefaultItemExcludes>$(DefaultItemExcludes);native/**;build/**</DefaultItemExcludes>
+    <DefaultItemExcludes>$(DefaultItemExcludes);ghostty/**;native/**;build/**</DefaultItemExcludes>
   </PropertyGroup>
 
   <ItemGroup>
@@ -29,7 +29,7 @@
     <None Include="build/win-arm64/bin/ghostty-windows.dll" Pack="true" PackagePath="runtimes/win-arm64/native" />
   </ItemGroup>
 
-  <Target Name="PackNative" BeforeTargets="GenerateNuspec" Inputs="native/build.zig;native/build.zig.zon;native/terminal.c" Outputs="build/win-x64/bin/ghostty-windows.dll;build/win-arm64/bin/ghostty-windows.dll">
+  <Target Name="PackNative" BeforeTargets="GenerateNuspec">
     <Exec WorkingDirectory="native" Command="zig build -j2 -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast --prefix ../build/win-x64" />
     <Exec WorkingDirectory="native" Command="zig build -j2 -Dtarget=aarch64-windows-gnu -Doptimize=ReleaseFast --prefix ../build/win-arm64" />
   </Target>
