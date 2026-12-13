@@ -1,0 +1,10 @@
+{
+  "sources": [
+    {
+      "name": "libghostty-windows",
+      "type": "local",
+      "path": "nuget",
+      "baseURI": "https://raw.githubusercontent.com/SagerNet/libghostty-windows/nuget/"
+    }
+  ]
+}

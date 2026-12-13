@@ -1,0 +1,110 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  ZIG_VERSION: 0.17.1
+  DOTNET_NOLOGO: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          use-cache: false
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/zig
+            native/.zig-cache
+          key: ghostty-vt-${{ env.ZIG_VERSION }}-${{ hashFiles('native/*') }}
+          restore-keys: ghostty-vt-${{ env.ZIG_VERSION }}-
+      - name: Pack Windows x64 and ARM64
+        run: |
+          args=()
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]
+            args+=("-p:Version=${GITHUB_REF_NAME#v}")
+          fi
+          dotnet pack -c Release -o artifacts "${args[@]}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nuget
+          path: artifacts/*.nupkg
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    concurrency: nuget-feed
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: nuget
+          path: nuget
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/download-artifact@v7
+        with:
+          name: nuget
+          path: artifacts
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release download "$GITHUB_REF_NAME" --pattern '*.nupkg' --dir released
+            cp released/*.nupkg artifacts/
+          else
+            args=()
+            if [[ "$GITHUB_REF_NAME" == *-* ]]; then args+=(--prerelease); fi
+            gh release create "$GITHUB_REF_NAME" artifacts/*.nupkg --verify-tag \
+              --title "$GITHUB_REF_NAME" "${args[@]}" \
+              --notes 'WinUI 3 terminal control for Windows x64 and ARM64. [NuGet feed](https://raw.githubusercontent.com/SagerNet/libghostty-windows/nuget/index.json)'
+          fi
+      - name: Publish anonymous NuGet feed
+        run: |
+          dotnet tool install --tool-path "$RUNNER_TEMP/tools" sleet --version 8.0.0
+          "$RUNNER_TEMP/tools/sleet" push artifacts/*.nupkg --skip-existing
+          git -C nuget add .
+          if ! git -C nuget diff --cached --quiet; then
+            git -C nuget config user.name 'github-actions[bot]'
+            git -C nuget config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git -C nuget commit -m "Publish SagerNet.Libghostty.WinUI ${GITHUB_REF_NAME#v}"
+            git -C nuget push origin HEAD:nuget
+          fi
+      - name: Sign in to NuGet.org
+        if: vars.NUGET_USER != ''
+        uses: NuGet/login@v1
+        id: login
+        with:
+          user: ${{ vars.NUGET_USER }}
+      - name: Publish to NuGet.org
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY || secrets.NUGET_API_KEY }}
+        if: env.NUGET_API_KEY != ''
+        run: dotnet nuget push artifacts/*.nupkg --source https://api.nuget.org/v3/index.json --api-key "$NUGET_API_KEY" --skip-duplicate
