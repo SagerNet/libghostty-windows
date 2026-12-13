@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows10.0.22621.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <AppxGeneratePriEnabled>false</AppxGeneratePriEnabled>
+    <IncludeProjectPriFile>false</IncludeProjectPriFile>
+    <Win2DWarnNoPlatform>false</Win2DWarnNoPlatform>
+    <RootNamespace>SagerNet.Ghostty</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Version>0.1.0-alpha.2</Version>
+    <Authors>nekohasekai</Authors>
+    <Description>WinUI 3 terminal control for byte-stream sessions powered by libghostty-vt.</Description>
+    <PackageLicenseExpression>GPL-3.0-or-later</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/SagerNet/libghostty-windows</RepositoryUrl>
+    <PackageProjectUrl>$(RepositoryUrl)</PackageProjectUrl>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <DefaultItemExcludes>$(DefaultItemExcludes);native/**;build/**</DefaultItemExcludes>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.0" />
+    <PackageReference Include="Microsoft.Graphics.Win2D" Version="1.4.0" />
+    <EmbeddedResource Include="Themes.txt" LogicalName="Themes.txt" />
+    <None Update="README.md;LICENSE;Ghostty-LICENSE.txt;Themes-LICENSE.txt" Pack="true" PackagePath="" />
+    <None Include="build/win-x64/bin/ghostty-windows.dll" Pack="true" PackagePath="runtimes/win-x64/native" />
+    <None Include="build/win-arm64/bin/ghostty-windows.dll" Pack="true" PackagePath="runtimes/win-arm64/native" />
+  </ItemGroup>
+
+  <Target Name="PackNative" BeforeTargets="GenerateNuspec" Inputs="native/build.zig;native/build.zig.zon;native/terminal.c" Outputs="build/win-x64/bin/ghostty-windows.dll;build/win-arm64/bin/ghostty-windows.dll">
+    <Exec WorkingDirectory="native" Command="zig build -j2 -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast --prefix ../build/win-x64" />
+    <Exec WorkingDirectory="native" Command="zig build -j2 -Dtarget=aarch64-windows-gnu -Doptimize=ReleaseFast --prefix ../build/win-arm64" />
+  </Target>
+</Project>

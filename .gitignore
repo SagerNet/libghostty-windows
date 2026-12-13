@@ -1,0 +1,9 @@
+.DS_Store
+.vs/
+.idea/
+.zig-cache/
+zig-pkg/
+zig-out/
+bin/
+obj/
+/build/
