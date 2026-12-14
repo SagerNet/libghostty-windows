@@ -10,7 +10,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Version>0.1.0-alpha.2</Version>
+    <Version>0.1.0-alpha.3</Version>
     <Authors>nekohasekai</Authors>
     <Description>WinUI 3 terminal control for byte-stream sessions powered by libghostty-vt.</Description>
     <PackageLicenseExpression>GPL-3.0-or-later</PackageLicenseExpression>
