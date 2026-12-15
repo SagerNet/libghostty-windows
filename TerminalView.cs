@@ -285,6 +285,7 @@ public sealed partial class TerminalView : UserControl, IDisposable
         if (frame.RowCount == 0) return;
         using var drawing = backing!.CreateDrawingSession();
         drawing.Antialiasing = CanvasAntialiasing.Aliased;
+        if (frame.Full != 0) drawing.Clear(ColorOf(frame.Background));
         var runs = new ReadOnlySpan<Native.Run>(frame.Runs, frame.RunCount);
         int index = 0;
         foreach (ushort y in new ReadOnlySpan<ushort>(frame.Rows, frame.RowCount))

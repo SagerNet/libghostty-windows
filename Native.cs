@@ -22,7 +22,7 @@ internal static unsafe partial class Native
         public byte* Text;
         public int RunCount, RowCount;
         public uint Background, Foreground, Cursor, CursorText;
-        public int CursorX, CursorY, CursorStyle;
+        public int CursorX, CursorY, CursorStyle, Full;
         public Run CursorCell;
     }
 

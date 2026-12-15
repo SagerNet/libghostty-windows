@@ -17,7 +17,7 @@ typedef struct {
     const uint8_t *text;
     uint32_t run_count, row_count;
     uint32_t background, foreground, cursor, cursor_text;
-    int32_t cursor_x, cursor_y, cursor_style;
+    int32_t cursor_x, cursor_y, cursor_style, full;
     Run cursor_cell;
 } Frame;
 
@@ -40,6 +40,7 @@ typedef struct {
     GhosttyRenderStateRowCells cells;
     GhosttyBuffer text, runs, dirty;
     uint32_t selection_bg, selection_fg, cursor_text;
+    uint32_t frame_bg, frame_fg;
 } Session;
 
 static bool reserve(GhosttyBuffer *buf, size_t size) {
@@ -316,7 +317,7 @@ API int terminal_key(Session *s, int vk, int scan, int extended, int mods, int a
     uint32_t unshifted = vk ? layout_char(vk, scan, false) : 0;
     uint8_t typed[4], plain[4];
     GhosttyMods consumed = 0;
-    if (!len && action && (mods & GHOSTTY_MODS_ALT)) {
+    if (!len && action && (mods & (GHOSTTY_MODS_CTRL | GHOSTTY_MODS_ALT))) {
         uint32_t c = layout_char(vk, scan, mods & GHOSTTY_MODS_SHIFT);
         if (c) {
             text = typed;
@@ -339,6 +340,11 @@ API int terminal_key(Session *s, int vk, int scan, int extended, int mods, int a
         s->output.ptr + s->output.len, s->output.cap - s->output.len, &written);
     ghostty_key_event_set_utf8(s->key, (GhosttyString){0});
     if (result || !written) return 0;
+    // Legacy keypad encoding always sends '.', even when the layout's decimal key types ','.
+    if (key == GHOSTTY_KEY_NUMPAD_DECIMAL && len && written == 1 && s->output.ptr[s->output.len] == '.') {
+        memmove(s->output.ptr + s->output.len, text, len);
+        written = len;
+    }
     s->output.len += written;
     return 1;
 }
@@ -548,17 +554,27 @@ API int terminal_frame(Session *s, Frame *frame, int focused) {
     GhosttyRenderStateCursor cursor = GHOSTTY_INIT_SIZED(GhosttyRenderStateCursor);
     if (ghostty_render_state_end_update(s->state) ||
         ghostty_render_state_get(s->state, GHOSTTY_RENDER_STATE_DATA_COLORS, &colors) ||
-        ghostty_render_state_get(s->state, GHOSTTY_RENDER_STATE_DATA_CURSOR, &cursor) ||
+        ghostty_render_state_get(s->state, GHOSTTY_RENDER_STATE_DATA_CURSOR, &cursor)) return 0;
+    // Default color and reverse video changes don't mark rows dirty.
+    uint32_t background = color(colors.background), foreground = color(colors.foreground);
+    if (background != s->frame_bg || foreground != s->frame_fg) {
+        s->frame_bg = background;
+        s->frame_fg = foreground;
+        terminal_frame_invalidate(s);
+    }
+    GhosttyRenderStateDirty dirty;
+    if (ghostty_render_state_get(s->state, GHOSTTY_RENDER_STATE_DATA_DIRTY, &dirty) ||
         ghostty_render_state_get(s->state, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &s->rows)) return 0;
     bool shown = cursor.visible && cursor.viewport_has_value;
     *frame = (Frame){
-        .background = color(colors.background),
-        .foreground = color(colors.foreground),
+        .background = background,
+        .foreground = foreground,
         .cursor = color(colors.cursor_has_value ? colors.cursor : colors.foreground),
         .cursor_text = s->cursor_text,
         .cursor_x = shown ? cursor.viewport_x - (cursor.wide_tail ? 1 : 0) : 0,
         .cursor_y = shown ? cursor.viewport_y : 0,
         .cursor_style = shown ? (focused ? (int)cursor.visual_style : GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW) : -1,
+        .full = dirty == GHOSTTY_RENDER_STATE_DIRTY_FULL,
     };
     s->text.len = s->runs.len = s->dirty.len = 0;
     for (uint16_t y; ghostty_render_state_row_iterator_next_dirty(s->rows, &y);) {
