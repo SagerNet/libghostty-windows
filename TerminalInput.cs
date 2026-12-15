@@ -17,7 +17,9 @@ public sealed partial class TerminalView
     private const int Press = 0, Release = 1, Motion = 2;
     private const int Left = 1, Right = 2, Middle = 3, WheelUp = 4, WheelDown = 5;
     private bool composing;
-    private int textKey, textMods;
+    private string preedit = "";
+    private int textKey, textScan, textMods;
+    private bool textExtended;
     private int pointerButton, wheelRemainder;
     private bool selecting;
 
@@ -29,21 +31,21 @@ public sealed partial class TerminalView
         };
         editor.GotFocus += (_, _) => SetFocus(true);
         editor.LostFocus += (_, _) => SetFocus(false);
-        editor.TextCompositionStarted += (_, _) =>
-        {
-            composing = true;
-            Canvas.SetZIndex(editor, 1);
-            editor.Opacity = 1;
-        };
+        editor.TextCompositionStarted += (_, _) => composing = true;
+        editor.TextCompositionChanged += (_, _) => SetPreedit(editor.Text);
         editor.TextCompositionEnded += (_, _) =>
         {
             composing = false;
-            Canvas.SetZIndex(editor, 0);
-            editor.Opacity = 0;
-            textKey = textMods = 0;
+            SetPreedit("");
+            textKey = textScan = textMods = 0;
+            textExtended = false;
             SendText();
         };
-        editor.TextChanged += (_, _) => SendText();
+        editor.TextChanged += (_, _) =>
+        {
+            if (composing) SetPreedit(editor.Text);
+            else SendText();
+        };
         editor.Paste += (_, e) =>
         {
             e.Handled = true;
@@ -56,17 +58,28 @@ public sealed partial class TerminalView
         surface.PointerReleased += OnRelease;
         surface.PointerCaptureLost += (_, _) =>
         {
+            if (selecting && session is not null)
+            {
+                using (session.Enter()) Native.SelectRelease(session.Handle);
+            }
             selecting = false;
             pointerButton = 0;
         };
         surface.PointerWheelChanged += OnWheel;
     }
 
+    private void SetPreedit(string text)
+    {
+        if (preedit == text) return;
+        preedit = text;
+        surface.Invalidate();
+    }
+
     private void SetFocus(bool value)
     {
-        if (session == 0 || focused == value) return;
+        if (session is null || focused == value) return;
         focused = value;
-        Native.Focus(session, value ? 1 : 0);
+        using (session.Enter()) Native.Focus(session.Handle, value ? 1 : 0);
         surface.Invalidate();
         Flush();
     }
@@ -81,7 +94,7 @@ public sealed partial class TerminalView
 
     private unsafe void OnKey(object sender, KeyRoutedEventArgs e)
     {
-        if (session == 0 || composing) return;
+        if (session is null || composing) return;
         int mods = Modifiers();
         bool down = !e.KeyStatus.IsKeyReleased;
         if (down)
@@ -109,56 +122,71 @@ public sealed partial class TerminalView
         bool special = e.Key is VirtualKey.Enter or VirtualKey.Tab or VirtualKey.Escape or
             VirtualKey.Back or VirtualKey.Delete or VirtualKey.Insert or VirtualKey.Home or
             VirtualKey.End or VirtualKey.PageUp or VirtualKey.PageDown or VirtualKey.Left or
-            VirtualKey.Right or VirtualKey.Up or VirtualKey.Down or >= VirtualKey.F1 and <= VirtualKey.F24;
+            VirtualKey.Right or VirtualKey.Up or VirtualKey.Down or VirtualKey.Clear or
+            >= VirtualKey.F1 and <= VirtualKey.F24;
+        int scan = (int)e.KeyStatus.ScanCode;
+        bool extended = e.KeyStatus.IsExtendedKey;
         if (down && !special && ((mods & (Ctrl | Alt)) == 0 || Down(VirtualKey.RightMenu)))
         {
             textKey = (int)e.Key;
+            textScan = scan;
+            textExtended = extended;
             textMods = mods & Shift;
             return;
         }
         int action = down ? (e.KeyStatus.WasKeyDown ? 2 : 1) : 0;
-        if (Native.Key(session, (int)e.Key, mods, action, null, 0) == 0) return;
+        using (session.Enter())
+        {
+            if (Native.Key(session.Handle, (int)e.Key, scan, extended ? 1 : 0, mods, action, null, 0) == 0) return;
+        }
         e.Handled = true;
         Flush(down);
     }
 
     private unsafe void SendText()
     {
-        if (session == 0 || composing || editor.Text.Length == 0) return;
+        if (session is null || composing || editor.Text.Length == 0) return;
         string text = editor.Text;
         editor.Text = "";
         if (text.Length == 1 && char.IsControl(text[0])) return;
         byte[] bytes = Encoding.UTF8.GetBytes(text);
-        fixed (byte* ptr = bytes)
+        bool encoded;
+        using (session.Enter())
         {
-            if (Native.Key(session, textKey, textMods, 1, ptr, (nuint)bytes.Length) != 0)
-                Flush(true);
-            else
-            {
-                Scroll(0);
-                Input?.Invoke(bytes);
-            }
+            fixed (byte* ptr = bytes)
+                encoded = Native.Key(session.Handle, textKey, textScan, textExtended ? 1 : 0, textMods, 1, ptr, (nuint)bytes.Length) != 0;
         }
-        textKey = textMods = 0;
+        textKey = textScan = textMods = 0;
+        textExtended = false;
+        if (encoded)
+        {
+            Flush(true);
+            return;
+        }
+        Scroll(0);
+        Input?.Invoke(bytes);
     }
 
     public unsafe bool Copy()
     {
-        if (session == 0) return false;
-        nuint length = Native.Copy(session, out byte* data);
-        if (length == 0) return false;
+        if (session is null) return false;
+        string text;
+        using (session.Enter())
+        {
+            nuint length = Native.Copy(session.Handle, out byte* data);
+            if (length == 0) return false;
+            text = Encoding.UTF8.GetString(data, checked((int)length));
+            Native.TextFree(data, length);
+        }
         try
         {
             var package = new DataPackage();
-            package.SetText(Encoding.UTF8.GetString(data, checked((int)length)));
+            package.SetText(text);
             Clipboard.SetContent(package);
-            Native.ClearSelection(session);
-            surface.Invalidate();
         }
-        catch (COMException) { }
-        finally
+        catch (Exception error)
         {
-            Native.CopyFree(data, length);
+            UiHandler.ShowError(this, error);
         }
         return true;
     }
@@ -170,78 +198,77 @@ public sealed partial class TerminalView
             var content = Clipboard.GetContent();
             if (!content.Contains(StandardDataFormats.Text)) return;
             var bytes = Encoding.UTF8.GetBytes(await content.GetTextAsync());
-            if (session == 0 || bytes.Length == 0) return;
-            int result;
-            unsafe
-            {
-                fixed (byte* ptr = bytes) result = Native.Paste(session, ptr, (nuint)bytes.Length, 0);
-            }
-            if (result == 0)
-            {
-                var confirmation = new ContentDialog
-                {
-                    XamlRoot = XamlRoot,
-                    Title = "Paste into terminal?",
-                    Content = "The clipboard contains line breaks or control characters that can run commands immediately.",
-                    PrimaryButtonText = "Paste",
-                    CloseButtonText = "Cancel",
-                    DefaultButton = ContentDialogButton.Close,
-                };
-                if (await confirmation.ShowAsync() != ContentDialogResult.Primary || session == 0) return;
-                unsafe
-                {
-                    fixed (byte* ptr = bytes) Native.Paste(session, ptr, (nuint)bytes.Length, 1);
-                }
-            }
-            Flush(true);
+            if (session is null || bytes.Length == 0) return;
+            if (!IsSafe(bytes) && !await UiHandler.ConfirmUnsafePasteAsync(this)) return;
+            Paste(bytes);
         }
-        catch (COMException) { }
+        catch (Exception error)
+        {
+            UiHandler.ShowError(this, error);
+        }
+    }
+
+    private static unsafe bool IsSafe(byte[] text)
+    {
+        fixed (byte* ptr = text) return Native.PasteIsSafe(ptr, (nuint)text.Length) != 0;
+    }
+
+    private unsafe void Paste(byte[] text)
+    {
+        if (session is null) return;
+        using (session.Enter())
+        {
+            fixed (byte* ptr = text) Native.Paste(session.Handle, ptr, (nuint)text.Length);
+        }
+        Flush(true);
     }
 
     private void Scroll(int lines)
     {
-        Native.Scroll(session, lines);
+        using (session!.Enter()) Native.Scroll(session.Handle, lines);
         surface.Invalidate();
     }
 
+    private (float X, float Y) Pixels(Point position) => (
+        Math.Clamp((float)position.X / cellWidth * pixelWidth, 0, Columns * pixelWidth - 1),
+        Math.Clamp((float)position.Y / cellHeight * pixelHeight, 0, Rows * pixelHeight - 1));
+
     private bool SendPointer(Point position, int action, int button)
     {
-        float x = Math.Clamp((float)position.X / cellWidth * pixelWidth, 0, Columns * pixelWidth - 1);
-        float y = Math.Clamp((float)position.Y / cellHeight * pixelHeight, 0, Rows * pixelHeight - 1);
-        if (Native.Mouse(session, action, button, Modifiers(), x, y) == 0) return false;
+        var (x, y) = Pixels(position);
+        using (session!.Enter())
+        {
+            if (Native.Mouse(session.Handle, action, button, Modifiers(), x, y) == 0) return false;
+        }
         Flush();
         return true;
     }
 
-    private void Select(Point position, bool start)
+    private void Select(Point position, bool press)
     {
-        int column = Math.Clamp((int)(position.X / cellWidth), 0, Columns - 1);
-        int row = Math.Clamp((int)(position.Y / cellHeight), 0, Rows - 1);
-        Native.Select(session, (ushort)column, (ushort)row, start ? 1 : 0);
+        var (x, y) = Pixels(position);
+        using (session!.Enter())
+        {
+            if (press) Native.SelectPress(session.Handle, x, y);
+            else Native.SelectDrag(session.Handle, x, y);
+        }
         surface.Invalidate();
     }
 
     private unsafe Uri? LinkAt(Point position)
     {
-        int x = Math.Clamp((int)(position.X / cellWidth), 0, Columns - 1);
-        int y = Math.Clamp((int)(position.Y / cellHeight), 0, Rows - 1);
-        byte* buffer = stackalloc byte[4096];
-        int length = (int)Native.Link(session, (ushort)x, (ushort)y, buffer, 4096);
-        if (length != 0) return WebLink(Encoding.UTF8.GetString(buffer, length));
-        if (Native.Render(session, out var frame, focused ? 1 : 0) == 0) return null;
-        var row = new StringBuilder();
-        int offset = -1;
-        foreach (var run in new ReadOnlySpan<Native.Run>(frame.Runs, frame.Count))
+        var (x, y) = Pixels(position);
+        string text;
+        bool hyperlink;
+        using (session!.Enter())
         {
-            if (run.Y != y) continue;
-            if (x >= run.X && x < run.X + run.Width) offset = row.Length + (run.Length == run.Width ? x - run.X : 0);
-            row.Append(Encoding.UTF8.GetString(frame.Text + run.Offset, run.Length));
+            nuint length = Native.Link(session.Handle, x, y, out byte* data, out int explicitLink);
+            if (length == 0) return null;
+            text = Encoding.UTF8.GetString(data, checked((int)length));
+            hyperlink = explicitLink != 0;
+            Native.TextFree(data, length);
         }
-        if (offset < 0) return null;
-        int start = offset, end = offset;
-        while (start > 0 && !char.IsWhiteSpace(row[start - 1])) start--;
-        while (end < row.Length && !char.IsWhiteSpace(row[end])) end++;
-        return WebLink(row.ToString(start, end - start).Trim('<', '>', '(', ')', '[', ']', '“', '”', ',', '.'));
+        return WebLink(hyperlink ? text : text.Trim('<', '>', '(', ')', '[', ']', '“', '”', ',', '.'));
     }
 
     private static Uri? WebLink(string text) =>
@@ -249,8 +276,10 @@ public sealed partial class TerminalView
 
     private void ShowContextMenu(Point position)
     {
+        bool selected;
+        using (session!.Enter()) selected = Native.HasSelection(session.Handle) != 0;
         var menu = new MenuFlyout();
-        var copy = new MenuFlyoutItem { Text = "Copy", KeyboardAcceleratorTextOverride = "Ctrl+C", IsEnabled = Native.HasSelection(session) != 0 };
+        var copy = new MenuFlyoutItem { Text = "Copy", KeyboardAcceleratorTextOverride = "Ctrl+C", IsEnabled = selected };
         copy.Click += (_, _) => Copy();
         var paste = new MenuFlyoutItem { Text = "Paste", KeyboardAcceleratorTextOverride = "Ctrl+V" };
         try { paste.IsEnabled = Clipboard.GetContent().Contains(StandardDataFormats.Text); }
@@ -266,14 +295,14 @@ public sealed partial class TerminalView
         }
         menu.Closed += (_, _) =>
         {
-            if (session != 0) editor.Focus(FocusState.Programmatic);
+            if (session is not null) editor.Focus(FocusState.Programmatic);
         };
         menu.ShowAt(surface, position);
     }
 
     private void OnPress(object sender, PointerRoutedEventArgs e)
     {
-        if (session == 0) return;
+        if (session is null) return;
         editor.Focus(FocusState.Pointer);
         var point = e.GetCurrentPoint(surface);
         pointerButton = point.Properties.IsRightButtonPressed ? Right : point.Properties.IsMiddleButtonPressed ? Middle : Left;
@@ -304,7 +333,7 @@ public sealed partial class TerminalView
 
     private void OnMove(object sender, PointerRoutedEventArgs e)
     {
-        if (session == 0) return;
+        if (session is null) return;
         var point = e.GetCurrentPoint(surface);
         if (selecting) Select(point.Position, false);
         else SendPointer(point.Position, Motion, pointerButton);
@@ -312,7 +341,7 @@ public sealed partial class TerminalView
 
     private void OnRelease(object sender, PointerRoutedEventArgs e)
     {
-        if (session == 0) return;
+        if (session is null) return;
         if (!selecting && pointerButton != 0) SendPointer(e.GetCurrentPoint(surface).Position, Release, pointerButton);
         surface.ReleasePointerCapture(e.Pointer);
         e.Handled = true;
@@ -320,13 +349,13 @@ public sealed partial class TerminalView
 
     private void OnWheel(object sender, PointerRoutedEventArgs e)
     {
-        if (session == 0) return;
+        if (session is null) return;
         var point = e.GetCurrentPoint(surface);
         if (point.Properties.IsHorizontalMouseWheel) return;
         wheelRemainder += point.Properties.MouseWheelDelta;
         int clicks = wheelRemainder / 120;
         wheelRemainder %= 120;
-        for (int i = 0; i < Math.Abs(clicks) && session != 0; i++)
+        for (int i = 0; i < Math.Abs(clicks) && session is not null; i++)
         {
             if (!SendPointer(point.Position, Press, clicks > 0 ? WheelUp : WheelDown))
                 Scroll(clicks > 0 ? -3 : 3);

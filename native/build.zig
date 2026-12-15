@@ -16,6 +16,7 @@ pub fn build(b: *std.Build) void {
     });
     module.addCSourceFile(.{ .file = b.path("terminal.c") });
     module.addCMacro("GHOSTTY_STATIC", "");
+    module.linkSystemLibrary("user32", .{});
     module.linkLibrary(ghostty.artifact("ghostty-vt-static"));
     b.installArtifact(b.addLibrary(.{
         .name = "ghostty-windows",

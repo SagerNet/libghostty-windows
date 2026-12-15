@@ -13,28 +13,33 @@ typedef struct {
 
 typedef struct {
     const Run *runs;
+    const uint16_t *rows;
     const uint8_t *text;
-    uint32_t count, background, cursor;
+    uint32_t run_count, row_count;
+    uint32_t background, foreground, cursor, cursor_text;
     int32_t cursor_x, cursor_y, cursor_style;
+    Run cursor_cell;
 } Frame;
 
 typedef struct {
     GhosttyTerminal terminal;
-    GhosttyRenderState state;
-    GhosttyRenderStateRowIterator rows;
-    GhosttyRenderStateRowCells cells;
     GhosttyKeyEncoder keys;
     GhosttyKeyEvent key;
     GhosttyMouseEncoder mouse;
     GhosttyMouseEvent pointer;
-    GhosttyTrackedGridRef anchor;
+    GhosttySelectionGesture gesture;
+    GhosttySelectionGestureEvent press, drag, release;
     GhosttySizeReportSize size;
-    GhosttyBuffer text, output, notice;
+    GhosttyBuffer output, notice;
     size_t notice_title;
-    uint32_t selection_bg, selection_fg, cursor_text;
     bool title_changed;
-    Run *runs;
     bool dark;
+
+    GhosttyRenderState state;
+    GhosttyRenderStateRowIterator rows;
+    GhosttyRenderStateRowCells cells;
+    GhosttyBuffer text, runs, dirty;
+    uint32_t selection_bg, selection_fg, cursor_text;
 } Session;
 
 static bool reserve(GhosttyBuffer *buf, size_t size) {
@@ -44,6 +49,13 @@ static bool reserve(GhosttyBuffer *buf, size_t size) {
     if (!data) return false;
     buf->ptr = data;
     buf->cap = capacity;
+    return true;
+}
+
+static bool append(GhosttyBuffer *buf, const void *data, size_t len) {
+    if (!reserve(buf, buf->len + len)) return false;
+    memcpy(buf->ptr + buf->len, data, len);
+    buf->len += len;
     return true;
 }
 
@@ -77,29 +89,8 @@ API int terminal_events(Session *s, GhosttyString *title, GhosttyString *heading
     return events;
 }
 
-API size_t terminal_link(Session *s, uint16_t x, uint16_t y, uint8_t *data, size_t cap) {
-    GhosttyGridRef ref;
-    GhosttyPoint point = { .tag = GHOSTTY_POINT_TAG_VIEWPORT, .value.coordinate = { .x = x, .y = y } };
-    if (ghostty_terminal_grid_ref(s->terminal, point, &ref)) return 0;
-    size_t len = 0;
-    if (ghostty_grid_ref_hyperlink_uri(&ref, data, cap, &len)) return 0;
-    return len;
-}
-
-API int terminal_has_selection(Session *s) {
-    GhosttySelection selection;
-    return !ghostty_terminal_get(s->terminal, GHOSTTY_TERMINAL_DATA_SELECTION, &selection);
-}
-
-API void terminal_clear_selection(Session *s) {
-    ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_SELECTION, NULL);
-}
-
 static void write_pty(GhosttyTerminal terminal, void *userdata, const uint8_t *data, size_t len) {
-    Session *s = userdata;
-    if (!reserve(&s->output, s->output.len + len)) return;
-    memcpy(s->output.ptr + s->output.len, data, len);
-    s->output.len += len;
+    append(&((Session *)userdata)->output, data, len);
 }
 
 static bool query_size(GhosttyTerminal terminal, void *userdata, GhosttySizeReportSize *size) {
@@ -113,7 +104,10 @@ static bool query_scheme(GhosttyTerminal terminal, void *userdata, GhosttyColorS
 }
 
 API void terminal_free(Session *s) {
-    ghostty_tracked_grid_ref_free(s->anchor);
+    ghostty_selection_gesture_event_free(s->release);
+    ghostty_selection_gesture_event_free(s->drag);
+    ghostty_selection_gesture_event_free(s->press);
+    ghostty_selection_gesture_free(s->gesture, s->terminal);
     ghostty_mouse_event_free(s->pointer);
     ghostty_mouse_encoder_free(s->mouse);
     ghostty_key_event_free(s->key);
@@ -122,7 +116,8 @@ API void terminal_free(Session *s) {
     ghostty_render_state_row_iterator_free(s->rows);
     ghostty_render_state_free(s->state);
     ghostty_terminal_free(s->terminal);
-    free(s->runs);
+    free(s->runs.ptr);
+    free(s->dirty.ptr);
     free(s->text.ptr);
     free(s->output.ptr);
     free(s->notice.ptr);
@@ -130,11 +125,6 @@ API void terminal_free(Session *s) {
 }
 
 API int terminal_resize(Session *s, uint16_t columns, uint16_t rows, uint32_t width, uint32_t height) {
-    if ((size_t)columns * rows > (size_t)s->size.columns * s->size.rows) {
-        Run *runs = realloc(s->runs, sizeof(Run) * columns * rows);
-        if (!runs) return 0;
-        s->runs = runs;
-    }
     if (ghostty_terminal_resize(s->terminal, columns, rows, width, height) != GHOSTTY_SUCCESS) return 0;
     s->size = (GhosttySizeReportSize){ .columns = columns, .rows = rows, .cell_width = width, .cell_height = height };
     GhosttyMouseEncoderSize size = GHOSTTY_INIT_SIZED(GhosttyMouseEncoderSize);
@@ -157,6 +147,10 @@ API Session *terminal_new(uint16_t columns, uint16_t rows, uint32_t width, uint3
         ghostty_key_event_new(NULL, &s->key) ||
         ghostty_mouse_encoder_new(NULL, &s->mouse) ||
         ghostty_mouse_event_new(NULL, &s->pointer) ||
+        ghostty_selection_gesture_new(NULL, &s->gesture) ||
+        ghostty_selection_gesture_event_new(NULL, &s->press, GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_PRESS) ||
+        ghostty_selection_gesture_event_new(NULL, &s->drag, GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_DRAG) ||
+        ghostty_selection_gesture_event_new(NULL, &s->release, GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_RELEASE) ||
         !terminal_resize(s, columns, rows, width, height)) {
         terminal_free(s);
         return NULL;
@@ -214,7 +208,7 @@ API void terminal_focus(Session *s, int focused) {
     uint8_t bytes[8];
     size_t len;
     if (!ghostty_focus_encode(focused ? GHOSTTY_FOCUS_GAINED : GHOSTTY_FOCUS_LOST, bytes, sizeof(bytes), &len))
-        write_pty(s->terminal, s, bytes, len);
+        append(&s->output, bytes, len);
 }
 
 API void terminal_scroll(Session *s, int lines) {
@@ -226,28 +220,52 @@ API void terminal_scroll(Session *s, int lines) {
     if (!lines) ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_SELECTION, NULL);
 }
 
-API int terminal_paste(Session *s, char *text, size_t len, int confirmed) {
-    bool bracketed = mode(s, GHOSTTY_MODE_BRACKETED_PASTE);
-    if (!confirmed && !bracketed && !ghostty_paste_is_safe(text, len)) return 0;
-    if (!reserve(&s->output, s->output.len + len + 16)) return -1;
-    size_t written;
-    if (ghostty_paste_encode(text, len, bracketed, s->output.ptr + s->output.len, len + 16, &written)) return -1;
-    s->output.len += written;
-    return 1;
+API int terminal_paste_is_safe(const char *text, size_t len) {
+    return ghostty_paste_is_safe(text, len);
 }
 
-static GhosttyKey key_code(int vk, uint32_t *unshifted) {
-    if (vk >= 'A' && vk <= 'Z') {
-        *unshifted = vk - 'A' + 'a';
-        return GHOSTTY_KEY_A + vk - 'A';
-    }
-    if (vk >= '0' && vk <= '9') {
-        *unshifted = vk;
-        return GHOSTTY_KEY_DIGIT_0 + vk - '0';
-    }
+static bool paste_read(void *userdata, GhosttyString mime, GhosttyWriter writer) {
+    const GhosttyString *text = userdata;
+    return writer.write(writer.userdata, text->ptr, text->len);
+}
+
+API void terminal_paste(Session *s, const uint8_t *text, size_t len) {
+    static const char plain[] = "text/plain";
+    GhosttyString contents = { text, len }, mime = { (const uint8_t *)plain, sizeof(plain) - 1 };
+    GhosttyPaste paste = GHOSTTY_INIT_SIZED(GhosttyPaste);
+    paste.location = GHOSTTY_CLIPBOARD_LOCATION_STANDARD;
+    paste.source = GHOSTTY_PASTE_SOURCE_CLIPBOARD;
+    paste.mimes = &mime;
+    paste.mimes_len = 1;
+    paste.reader.read = paste_read;
+    paste.reader.userdata = &contents;
+    paste.allow_unsafe = true;
+    ghostty_terminal_paste(s->terminal, &paste, NULL);
+}
+
+static const uint8_t scan_keys[] = {
+    [0x02] = GHOSTTY_KEY_DIGIT_1, [0x03] = GHOSTTY_KEY_DIGIT_2, [0x04] = GHOSTTY_KEY_DIGIT_3,
+    [0x05] = GHOSTTY_KEY_DIGIT_4, [0x06] = GHOSTTY_KEY_DIGIT_5, [0x07] = GHOSTTY_KEY_DIGIT_6,
+    [0x08] = GHOSTTY_KEY_DIGIT_7, [0x09] = GHOSTTY_KEY_DIGIT_8, [0x0A] = GHOSTTY_KEY_DIGIT_9,
+    [0x0B] = GHOSTTY_KEY_DIGIT_0, [0x0C] = GHOSTTY_KEY_MINUS, [0x0D] = GHOSTTY_KEY_EQUAL,
+    [0x10] = GHOSTTY_KEY_Q, [0x11] = GHOSTTY_KEY_W, [0x12] = GHOSTTY_KEY_E, [0x13] = GHOSTTY_KEY_R,
+    [0x14] = GHOSTTY_KEY_T, [0x15] = GHOSTTY_KEY_Y, [0x16] = GHOSTTY_KEY_U, [0x17] = GHOSTTY_KEY_I,
+    [0x18] = GHOSTTY_KEY_O, [0x19] = GHOSTTY_KEY_P, [0x1A] = GHOSTTY_KEY_BRACKET_LEFT,
+    [0x1B] = GHOSTTY_KEY_BRACKET_RIGHT, [0x1E] = GHOSTTY_KEY_A, [0x1F] = GHOSTTY_KEY_S,
+    [0x20] = GHOSTTY_KEY_D, [0x21] = GHOSTTY_KEY_F, [0x22] = GHOSTTY_KEY_G, [0x23] = GHOSTTY_KEY_H,
+    [0x24] = GHOSTTY_KEY_J, [0x25] = GHOSTTY_KEY_K, [0x26] = GHOSTTY_KEY_L,
+    [0x27] = GHOSTTY_KEY_SEMICOLON, [0x28] = GHOSTTY_KEY_QUOTE, [0x29] = GHOSTTY_KEY_BACKQUOTE,
+    [0x2B] = GHOSTTY_KEY_BACKSLASH, [0x2C] = GHOSTTY_KEY_Z, [0x2D] = GHOSTTY_KEY_X,
+    [0x2E] = GHOSTTY_KEY_C, [0x2F] = GHOSTTY_KEY_V, [0x30] = GHOSTTY_KEY_B, [0x31] = GHOSTTY_KEY_N,
+    [0x32] = GHOSTTY_KEY_M, [0x33] = GHOSTTY_KEY_COMMA, [0x34] = GHOSTTY_KEY_PERIOD,
+    [0x35] = GHOSTTY_KEY_SLASH, [0x39] = GHOSTTY_KEY_SPACE, [0x56] = GHOSTTY_KEY_INTL_BACKSLASH,
+};
+
+static GhosttyKey key_code(int vk, int scan, bool extended) {
     if (vk >= VK_F1 && vk <= VK_F24) return GHOSTTY_KEY_F1 + vk - VK_F1;
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return GHOSTTY_KEY_NUMPAD_0 + vk - VK_NUMPAD0;
     switch (vk) {
-        case VK_RETURN: return GHOSTTY_KEY_ENTER;
+        case VK_RETURN: return extended ? GHOSTTY_KEY_NUMPAD_ENTER : GHOSTTY_KEY_ENTER;
         case VK_ESCAPE: return GHOSTTY_KEY_ESCAPE;
         case VK_BACK: return GHOSTTY_KEY_BACKSPACE;
         case VK_TAB: return GHOSTTY_KEY_TAB;
@@ -261,39 +279,61 @@ static GhosttyKey key_code(int vk, uint32_t *unshifted) {
         case VK_RIGHT: return GHOSTTY_KEY_ARROW_RIGHT;
         case VK_UP: return GHOSTTY_KEY_ARROW_UP;
         case VK_DOWN: return GHOSTTY_KEY_ARROW_DOWN;
-        case VK_SPACE: *unshifted = ' '; return GHOSTTY_KEY_SPACE;
-        case VK_OEM_MINUS: *unshifted = '-'; return GHOSTTY_KEY_MINUS;
-        case VK_OEM_PLUS: *unshifted = '='; return GHOSTTY_KEY_EQUAL;
-        case VK_OEM_1: *unshifted = ';'; return GHOSTTY_KEY_SEMICOLON;
-        case VK_OEM_2: *unshifted = '/'; return GHOSTTY_KEY_SLASH;
-        case VK_OEM_3: *unshifted = '`'; return GHOSTTY_KEY_BACKQUOTE;
-        case VK_OEM_4: *unshifted = '['; return GHOSTTY_KEY_BRACKET_LEFT;
-        case VK_OEM_5: *unshifted = '\\'; return GHOSTTY_KEY_BACKSLASH;
-        case VK_OEM_6: *unshifted = ']'; return GHOSTTY_KEY_BRACKET_RIGHT;
-        case VK_OEM_7: *unshifted = '\''; return GHOSTTY_KEY_QUOTE;
-        case VK_OEM_PERIOD: *unshifted = '.'; return GHOSTTY_KEY_PERIOD;
-        case VK_OEM_COMMA: *unshifted = ','; return GHOSTTY_KEY_COMMA;
-        default: return GHOSTTY_KEY_UNIDENTIFIED;
+        case VK_CLEAR: return GHOSTTY_KEY_NUMPAD_BEGIN;
+        case VK_MULTIPLY: return GHOSTTY_KEY_NUMPAD_MULTIPLY;
+        case VK_ADD: return GHOSTTY_KEY_NUMPAD_ADD;
+        case VK_SEPARATOR: return GHOSTTY_KEY_NUMPAD_SEPARATOR;
+        case VK_SUBTRACT: return GHOSTTY_KEY_NUMPAD_SUBTRACT;
+        case VK_DECIMAL: return GHOSTTY_KEY_NUMPAD_DECIMAL;
+        case VK_DIVIDE: return GHOSTTY_KEY_NUMPAD_DIVIDE;
     }
+    if (!extended && scan > 0 && scan < (int)sizeof(scan_keys)) return scan_keys[scan];
+    return GHOSTTY_KEY_UNIDENTIFIED;
 }
 
-API int terminal_key(Session *s, int vk, int mods, int action, const uint8_t *text, size_t len) {
-    uint32_t unshifted = 0;
-    GhosttyKey key = key_code(vk, &unshifted);
+static uint32_t layout_char(int vk, int scan, bool shift) {
+    BYTE state[256] = {0};
+    if (shift) state[VK_SHIFT] = 0x80;
+    WCHAR units[4];
+    int count = ToUnicodeEx(vk, scan, state, units, 4, 4, GetKeyboardLayout(0));
+    if (count == 1 && units[0] >= 0x20 && units[0] != 0x7F && (units[0] < 0xD800 || units[0] > 0xDFFF)) return units[0];
+    if (count == 2 && units[0] >= 0xD800 && units[0] < 0xDC00 && units[1] >= 0xDC00 && units[1] <= 0xDFFF)
+        return 0x10000 + ((units[0] - 0xD800) << 10) + (units[1] - 0xDC00);
+    return 0;
+}
+
+static size_t utf8_encode(uint32_t c, uint8_t *out) {
+    if (c < 0x80) { out[0] = c; return 1; }
+    if (c < 0x800) { out[0] = 0xC0 | c >> 6; out[1] = 0x80 | (c & 0x3F); return 2; }
+    if (c < 0x10000) { out[0] = 0xE0 | c >> 12; out[1] = 0x80 | (c >> 6 & 0x3F); out[2] = 0x80 | (c & 0x3F); return 3; }
+    out[0] = 0xF0 | c >> 18; out[1] = 0x80 | (c >> 12 & 0x3F); out[2] = 0x80 | (c >> 6 & 0x3F); out[3] = 0x80 | (c & 0x3F);
+    return 4;
+}
+
+API int terminal_key(Session *s, int vk, int scan, int extended, int mods, int action, const uint8_t *text, size_t len) {
+    GhosttyKey key = key_code(vk, scan, extended);
     if (key == GHOSTTY_KEY_UNIDENTIFIED && !len) return 0;
-    if (!reserve(&s->output, s->output.len + len + 256)) return 0;
-    uint8_t alt_char = unshifted;
-    if (!len && action && unshifted && (mods & GHOSTTY_MODS_ALT)) {
-        if ((mods & GHOSTTY_MODS_SHIFT) && alt_char >= 'a' && alt_char <= 'z') alt_char -= 32;
-        text = &alt_char;
-        len = 1;
+    uint32_t unshifted = vk ? layout_char(vk, scan, false) : 0;
+    uint8_t typed[4], plain[4];
+    GhosttyMods consumed = 0;
+    if (!len && action && (mods & GHOSTTY_MODS_ALT)) {
+        uint32_t c = layout_char(vk, scan, mods & GHOSTTY_MODS_SHIFT);
+        if (c) {
+            text = typed;
+            len = utf8_encode(c, typed);
+        }
     }
+    if (len && (mods & GHOSTTY_MODS_SHIFT) &&
+        (len != utf8_encode(unshifted, plain) || memcmp(text, plain, len)))
+        consumed = GHOSTTY_MODS_SHIFT;
     ghostty_key_encoder_set_from_terminal(s->keys, s->terminal);
     ghostty_key_event_set_action(s->key, action);
     ghostty_key_event_set_key(s->key, key);
     ghostty_key_event_set_mods(s->key, mods);
+    ghostty_key_event_set_consumed_mods(s->key, consumed);
     ghostty_key_event_set_unshifted_codepoint(s->key, unshifted);
     ghostty_key_event_set_utf8(s->key, (GhosttyString){ .ptr = text, .len = len });
+    if (!reserve(&s->output, s->output.len + len + 256)) return 0;
     size_t written = 0;
     GhosttyResult result = ghostty_key_encoder_encode(s->keys, s->key,
         s->output.ptr + s->output.len, s->output.cap - s->output.len, &written);
@@ -311,7 +351,7 @@ API int terminal_mouse(Session *s, int action, int button, int mods, float x, fl
             GhosttyTerminalScreen screen;
             ghostty_terminal_get(s->terminal, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen);
             if (screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE && mode(s, GHOSTTY_MODE_MOUSE_ALTERNATE_SCROLL))
-                return terminal_key(s, button == GHOSTTY_MOUSE_BUTTON_FOUR ? VK_UP : VK_DOWN, 0, GHOSTTY_KEY_ACTION_PRESS, NULL, 0);
+                return terminal_key(s, button == GHOSTTY_MOUSE_BUTTON_FOUR ? VK_UP : VK_DOWN, 0, 1, 0, GHOSTTY_KEY_ACTION_PRESS, NULL, 0);
         }
         return 0;
     }
@@ -327,39 +367,99 @@ API int terminal_mouse(Session *s, int action, int button, int mods, float x, fl
     uint8_t bytes[128];
     size_t len;
     if (!ghostty_mouse_encoder_encode(s->mouse, s->pointer, bytes, sizeof(bytes), &len) && len)
-        write_pty(s->terminal, s, bytes, len);
+        append(&s->output, bytes, len);
     return 1;
 }
 
-API void terminal_select(Session *s, uint16_t x, uint16_t y, int start) {
-    GhosttyPoint point = { .tag = GHOSTTY_POINT_TAG_VIEWPORT, .value.coordinate = { .x = x, .y = y } };
-    if (start) {
-        ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_SELECTION, NULL);
-        ghostty_tracked_grid_ref_free(s->anchor);
-        ghostty_terminal_grid_ref_track(s->terminal, point, &s->anchor);
-    } else {
-        GhosttySelection selection = {0};
-        if (!ghostty_tracked_grid_ref_snapshot(s->anchor, &selection.start) &&
-            !ghostty_terminal_grid_ref(s->terminal, point, &selection.end))
-            ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_SELECTION, &selection);
-    }
+static bool cell_at(Session *s, float x, float y, GhosttyGridRef *ref) {
+    GhosttyPoint point = { .tag = GHOSTTY_POINT_TAG_VIEWPORT, .value.coordinate = {
+        .x = (uint16_t)(x / s->size.cell_width), .y = (uint32_t)(y / s->size.cell_height) } };
+    return ghostty_terminal_grid_ref(s->terminal, point, ref) == GHOSTTY_SUCCESS;
 }
 
-API size_t terminal_copy(Session *s, uint8_t **data) {
+static void select_gesture(Session *s, GhosttySelectionGestureEvent event) {
     GhosttySelection selection;
+    bool selected = ghostty_selection_gesture_event(s->gesture, s->terminal, event, &selection) == GHOSTTY_SUCCESS;
+    ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_SELECTION, selected ? &selection : NULL);
+}
+
+API void terminal_select_press(Session *s, float x, float y) {
+    GhosttyGridRef ref;
+    if (!cell_at(s, x, y, &ref)) return;
+    GhosttySurfacePosition position = { x, y };
+    uint64_t time = GetTickCount64() * 1000000, interval = (uint64_t)GetDoubleClickTime() * 1000000;
+    double distance = s->size.cell_width;
+    ghostty_selection_gesture_event_set(s->press, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF, &ref);
+    ghostty_selection_gesture_event_set(s->press, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_POSITION, &position);
+    ghostty_selection_gesture_event_set(s->press, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_TIME_NS, &time);
+    ghostty_selection_gesture_event_set(s->press, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REPEAT_INTERVAL_NS, &interval);
+    ghostty_selection_gesture_event_set(s->press, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REPEAT_DISTANCE, &distance);
+    select_gesture(s, s->press);
+}
+
+API void terminal_select_drag(Session *s, float x, float y) {
+    GhosttyGridRef ref;
+    if (!cell_at(s, x, y, &ref)) return;
+    GhosttySurfacePosition position = { x, y };
+    GhosttySelectionGestureGeometry geometry = {
+        .columns = s->size.columns,
+        .cell_width = s->size.cell_width,
+        .screen_height = s->size.rows * s->size.cell_height,
+    };
+    ghostty_selection_gesture_event_set(s->drag, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF, &ref);
+    ghostty_selection_gesture_event_set(s->drag, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_POSITION, &position);
+    ghostty_selection_gesture_event_set(s->drag, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_GEOMETRY, &geometry);
+    select_gesture(s, s->drag);
+}
+
+API void terminal_select_release(Session *s) {
+    ghostty_selection_gesture_event(s->gesture, s->terminal, s->release, NULL);
+}
+
+API int terminal_has_selection(Session *s) {
+    GhosttySelection selection;
+    return !ghostty_terminal_get(s->terminal, GHOSTTY_TERMINAL_DATA_SELECTION, &selection);
+}
+
+static size_t format(Session *s, const GhosttySelection *selection, uint8_t **data) {
     GhosttyFormatter formatter;
-    if (ghostty_terminal_get(s->terminal, GHOSTTY_TERMINAL_DATA_SELECTION, &selection) ||
-        ghostty_formatter_terminal_new(NULL, &formatter, s->terminal)) return 0;
-    ghostty_formatter_set(formatter, GHOSTTY_FORMATTER_OPT_SELECTION, &selection);
+    if (ghostty_formatter_terminal_new(NULL, &formatter, s->terminal)) return 0;
+    ghostty_formatter_set(formatter, GHOSTTY_FORMATTER_OPT_SELECTION, selection);
     ghostty_formatter_set(formatter, GHOSTTY_FORMATTER_OPT_TRIM, &(bool){true});
     ghostty_formatter_set(formatter, GHOSTTY_FORMATTER_OPT_UNWRAP, &(bool){true});
     size_t len = 0;
-    ghostty_formatter_format_alloc(formatter, NULL, data, &len);
+    if (ghostty_formatter_format_alloc(formatter, NULL, data, &len)) len = 0;
     ghostty_formatter_free(formatter);
     return len;
 }
 
-API void terminal_copy_free(uint8_t *data, size_t len) {
+API size_t terminal_copy(Session *s, uint8_t **data) {
+    GhosttySelection selection;
+    if (ghostty_terminal_get(s->terminal, GHOSTTY_TERMINAL_DATA_SELECTION, &selection)) return 0;
+    return format(s, &selection, data);
+}
+
+API size_t terminal_link(Session *s, float x, float y, uint8_t **data, int *hyperlink) {
+    static const uint32_t boundaries[] = { ' ', '\t', '"', '\'', '`', '<', '>', 0x2502 };
+    GhosttyTerminalSelectWordOptions word = GHOSTTY_INIT_SIZED(GhosttyTerminalSelectWordOptions);
+    if (!cell_at(s, x, y, &word.ref)) return 0;
+    size_t len = 0;
+    *hyperlink = ghostty_grid_ref_hyperlink_uri(&word.ref, NULL, 0, &len) == GHOSTTY_OUT_OF_SPACE && len;
+    if (*hyperlink) {
+        *data = ghostty_alloc(NULL, len);
+        if (!*data) return 0;
+        if (!ghostty_grid_ref_hyperlink_uri(&word.ref, *data, len, &len)) return len;
+        ghostty_free(NULL, *data, len);
+        return 0;
+    }
+    word.boundary_codepoints = boundaries;
+    word.boundary_codepoints_len = sizeof(boundaries) / sizeof(*boundaries);
+    GhosttySelection selection;
+    if (ghostty_terminal_select_word(s->terminal, &word, &selection)) return 0;
+    return format(s, &selection, data);
+}
+
+API void terminal_text_free(uint8_t *data, size_t len) {
     ghostty_free(NULL, data, len);
 }
 
@@ -387,67 +487,100 @@ static bool append_cell(Session *s, Run *run) {
     return true;
 }
 
-API int terminal_render(Session *s, Frame *frame, int focused) {
+static GhosttyCellWide cell_style(Session *s, GhosttyStyle *style) {
+    GhosttyCell cell;
+    GhosttyCellWide wide;
+    ghostty_render_state_row_cells_get(s->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &cell);
+    ghostty_cell_get(cell, GHOSTTY_CELL_DATA_WIDE, &wide);
+    ghostty_render_state_row_cells_get(s->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, style);
+    return wide;
+}
+
+static bool append_row(Session *s, uint16_t y, const GhosttyRenderStateColors *colors) {
+    ghostty_render_state_row_get(s->rows, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &s->cells);
+    GhosttyRenderStateRowSelection selection = GHOSTTY_INIT_SIZED(GhosttyRenderStateRowSelection);
+    bool selected = ghostty_render_state_row_get(s->rows, GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION, &selection) == GHOSTTY_SUCCESS;
+    bool mergeable = false;
+    for (uint16_t x = 0; ghostty_render_state_row_cells_next(s->cells); x++) {
+        GhosttyStyle style;
+        GhosttyCellWide wide = cell_style(s, &style);
+        if (wide == GHOSTTY_CELL_WIDE_SPACER_TAIL) continue;
+        GhosttyColorRgb fg, bg;
+        if (ghostty_render_state_row_cells_get(s->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR, &fg)) fg = colors->foreground;
+        if (ghostty_render_state_row_cells_get(s->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &bg)) bg = colors->background;
+
+        bool inverse = style.flags & GHOSTTY_STYLE_FLAG_INVERSE;
+        Run run = {
+            .x = x, .y = y, .width = wide == GHOSTTY_CELL_WIDE_WIDE ? 2 : 1,
+            .foreground = color(inverse ? bg : fg),
+            .background = color(inverse ? fg : bg),
+            .flags = style.flags,
+        };
+        if (selected && x >= selection.start_x && x <= selection.end_x) {
+            run.foreground = s->selection_fg;
+            run.background = s->selection_bg;
+        }
+        if (!append_cell(s, &run)) return false;
+        bool simple = run.width == 1 && run.length == 1;
+        Run *previous = mergeable ? (Run *)(s->runs.ptr + s->runs.len) - 1 : NULL;
+        if (simple && previous && run.foreground == previous->foreground &&
+            run.background == previous->background && run.flags == previous->flags) {
+            previous->width++;
+            previous->length++;
+        } else {
+            if (!append(&s->runs, &run, sizeof(run))) return false;
+            mergeable = simple;
+        }
+    }
+    return true;
+}
+
+API int terminal_frame_begin(Session *s) {
+    return ghostty_render_state_begin_update(s->state, s->terminal) == GHOSTTY_SUCCESS;
+}
+
+API void terminal_frame_invalidate(Session *s) {
+    ghostty_render_state_set(s->state, GHOSTTY_RENDER_STATE_OPT_DIRTY, &(GhosttyRenderStateDirty){GHOSTTY_RENDER_STATE_DIRTY_FULL});
+}
+
+API int terminal_frame(Session *s, Frame *frame, int focused) {
     GhosttyRenderStateColors colors = GHOSTTY_INIT_SIZED(GhosttyRenderStateColors);
     GhosttyRenderStateCursor cursor = GHOSTTY_INIT_SIZED(GhosttyRenderStateCursor);
-    if (ghostty_render_state_update(s->state, s->terminal) ||
+    if (ghostty_render_state_end_update(s->state) ||
         ghostty_render_state_get(s->state, GHOSTTY_RENDER_STATE_DATA_COLORS, &colors) ||
         ghostty_render_state_get(s->state, GHOSTTY_RENDER_STATE_DATA_CURSOR, &cursor) ||
         ghostty_render_state_get(s->state, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &s->rows)) return 0;
+    bool shown = cursor.visible && cursor.viewport_has_value;
     *frame = (Frame){
         .background = color(colors.background),
+        .foreground = color(colors.foreground),
         .cursor = color(colors.cursor_has_value ? colors.cursor : colors.foreground),
-        .cursor_x = cursor.viewport_x - (cursor.wide_tail ? 1 : 0),
-        .cursor_y = cursor.viewport_y,
-        .cursor_style = cursor.visible && cursor.viewport_has_value
-            ? (focused ? (int)cursor.visual_style : GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW) : -1,
+        .cursor_text = s->cursor_text,
+        .cursor_x = shown ? cursor.viewport_x - (cursor.wide_tail ? 1 : 0) : 0,
+        .cursor_y = shown ? cursor.viewport_y : 0,
+        .cursor_style = shown ? (focused ? (int)cursor.visual_style : GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW) : -1,
     };
-    s->text.len = 0;
-    for (uint16_t y = 0; ghostty_render_state_row_iterator_next(s->rows); y++) {
-        ghostty_render_state_row_get(s->rows, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &s->cells);
-        GhosttyRenderStateRowSelection selection = GHOSTTY_INIT_SIZED(GhosttyRenderStateRowSelection);
-        bool selected = ghostty_render_state_row_get(s->rows, GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION, &selection) == GHOSTTY_SUCCESS;
-        Run *previous = NULL;
-        for (uint16_t x = 0; ghostty_render_state_row_cells_next(s->cells); x++) {
-            GhosttyCell cell;
-            GhosttyCellWide wide;
-            ghostty_render_state_row_cells_get(s->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &cell);
-            ghostty_cell_get(cell, GHOSTTY_CELL_DATA_WIDE, &wide);
-            if (wide == GHOSTTY_CELL_WIDE_SPACER_TAIL) continue;
+    s->text.len = s->runs.len = s->dirty.len = 0;
+    for (uint16_t y; ghostty_render_state_row_iterator_next_dirty(s->rows, &y);) {
+        if (!append(&s->dirty, &y, sizeof(y)) || !append_row(s, y, &colors)) return 0;
+    }
+    if (shown && !ghostty_render_state_get(s->state, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &s->rows)) {
+        int y = -1;
+        while (y < frame->cursor_y && ghostty_render_state_row_iterator_next(s->rows)) y++;
+        if (y == frame->cursor_y &&
+            !ghostty_render_state_row_get(s->rows, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &s->cells) &&
+            !ghostty_render_state_row_cells_select(s->cells, frame->cursor_x)) {
             GhosttyStyle style;
-            GhosttyColorRgb fg, bg;
-            ghostty_render_state_row_cells_get(s->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &style);
-            if (ghostty_render_state_row_cells_get(s->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR, &fg)) fg = colors.foreground;
-            if (ghostty_render_state_row_cells_get(s->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &bg)) bg = colors.background;
-
-            bool inverse = style.flags & GHOSTTY_STYLE_FLAG_INVERSE;
-            Run run = {
-                .x = x, .y = y, .width = wide == GHOSTTY_CELL_WIDE_WIDE ? 2 : 1,
-                .foreground = color(inverse ? bg : fg),
-                .background = color(inverse ? fg : bg),
-                .flags = style.flags,
-            };
-            if (selected && x >= selection.start_x && x <= selection.end_x) {
-                run.foreground = s->selection_fg;
-                run.background = s->selection_bg;
-            }
-            if (frame->cursor_style == GHOSTTY_CURSOR_STYLE_BLOCK && x == frame->cursor_x && y == frame->cursor_y) {
-                run.foreground = s->cursor_text;
-                run.background = frame->cursor;
-            }
+            Run run = { .width = cell_style(s, &style) == GHOSTTY_CELL_WIDE_WIDE ? 2 : 1 };
+            run.flags = style.flags;
             if (!append_cell(s, &run)) return 0;
-            bool simple = run.width == 1 && run.length == 1;
-            if (simple && previous && run.foreground == previous->foreground &&
-                run.background == previous->background && run.flags == previous->flags) {
-                previous->width++;
-                previous->length++;
-            } else {
-                s->runs[frame->count++] = run;
-                previous = simple ? &s->runs[frame->count - 1] : NULL;
-            }
+            frame->cursor_cell = run;
         }
     }
-    frame->runs = s->runs;
+    frame->runs = (const Run *)s->runs.ptr;
+    frame->run_count = s->runs.len / sizeof(Run);
+    frame->rows = (const uint16_t *)s->dirty.ptr;
+    frame->row_count = s->dirty.len / sizeof(uint16_t);
     frame->text = s->text.ptr;
     ghostty_render_state_clean(s->state);
     return 1;
