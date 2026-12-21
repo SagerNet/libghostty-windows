@@ -73,6 +73,7 @@ internal sealed unsafe class TerminalSession : IDisposable
     private readonly Thread parser;
     private readonly DispatcherQueue dispatcher;
     private readonly Action changed;
+    private TaskCompletionSource? drained;
     private bool stopping;
     private int terminalWaiters;
     private int changePending;
@@ -96,16 +97,29 @@ internal sealed unsafe class TerminalSession : IDisposable
         return scope;
     }
 
-    public void Write(ReadOnlySpan<byte> data, bool wait)
+    public void Write(ReadOnlySpan<byte> data)
     {
-        if (data.IsEmpty) return;
+        lock (queueLock) Enqueue(data);
+    }
+
+    public ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested) return ValueTask.FromCanceled(cancellationToken);
         lock (queueLock)
         {
-            if (stopping) return;
-            ring.Push(data);
-            Monitor.PulseAll(queueLock);
-            while (wait && ring.Backlogged && !stopping) Monitor.Wait(queueLock);
+            if (!Enqueue(data.Span) || !ring.Backlogged) return ValueTask.CompletedTask;
+            drained ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            return new ValueTask(drained.Task.WaitAsync(cancellationToken));
         }
+    }
+
+    private bool Enqueue(ReadOnlySpan<byte> data)
+    {
+        if (stopping || data.IsEmpty) return false;
+        bool wake = ring.IsEmpty;
+        ring.Push(data);
+        if (wake) Monitor.Pulse(queueLock);
+        return true;
     }
 
     private void ParseLoop()
@@ -132,9 +146,12 @@ internal sealed unsafe class TerminalSession : IDisposable
                     parsed += front.Count;
                     lock (queueLock)
                     {
-                        bool backlogged = ring.Backlogged;
                         ring.Consume(front.Count);
-                        if (backlogged && !ring.Backlogged) Monitor.PulseAll(queueLock);
+                        if (!ring.Backlogged && drained != null)
+                        {
+                            drained.SetResult();
+                            drained = null;
+                        }
                     }
                 }
             }
@@ -155,7 +172,9 @@ internal sealed unsafe class TerminalSession : IDisposable
         lock (queueLock)
         {
             stopping = true;
-            Monitor.PulseAll(queueLock);
+            drained?.SetResult();
+            drained = null;
+            Monitor.Pulse(queueLock);
         }
         parser.Join();
         Native.Free(Handle);

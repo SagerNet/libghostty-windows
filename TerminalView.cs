@@ -3,7 +3,6 @@ using Microsoft.Graphics.Canvas;
 using Microsoft.Graphics.Canvas.Text;
 using Microsoft.Graphics.Canvas.UI.Xaml;
 using Microsoft.UI;
-using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -33,7 +32,6 @@ public sealed partial class TerminalView : UserControl, IDisposable
 
     public ITerminalUiHandler UiHandler { get; set; } = new TerminalDialogUiHandler();
 
-    private readonly DispatcherQueue dispatcher;
     private readonly CanvasControl surface = new();
     private readonly CanvasTextFormat[] formats = new CanvasTextFormat[4];
     private readonly TextBox editor = new()
@@ -74,7 +72,6 @@ public sealed partial class TerminalView : UserControl, IDisposable
 
     public TerminalView()
     {
-        dispatcher = DispatcherQueue;
         FontFamily = new FontFamily("Consolas");
         FontSize = 16;
         IsTabStop = true;
@@ -85,7 +82,7 @@ public sealed partial class TerminalView : UserControl, IDisposable
 
         nint handle = Native.Create((ushort)Columns, (ushort)Rows, pixelWidth, pixelHeight);
         if (handle == 0) throw new InvalidOperationException("Could not create the Ghostty terminal.");
-        session = new TerminalSession(handle, dispatcher, OnOutput);
+        session = new TerminalSession(handle, DispatcherQueue, OnOutput);
         SetTheme();
         ActualThemeChanged += (_, _) => SetTheme();
         Loaded += (_, _) =>
@@ -182,10 +179,10 @@ public sealed partial class TerminalView : UserControl, IDisposable
         Flush();
     }
 
-    /// <summary>
-    /// Queues terminal output for parsing. Off the UI thread, blocks while the parser is too far behind.
-    /// </summary>
-    public void Write(ReadOnlySpan<byte> data) => session?.Write(data, !dispatcher.HasThreadAccess);
+    public void Write(ReadOnlySpan<byte> data) => session?.Write(data);
+
+    public ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default) =>
+        session?.WriteAsync(data, cancellationToken) ?? ValueTask.CompletedTask;
 
     private void OnOutput()
     {
